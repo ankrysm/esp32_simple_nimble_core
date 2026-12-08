@@ -47,8 +47,6 @@
 
 #define BLE_MESSAGE_LEN 20 // max. payload in NimBLE is 27 bytes
 
-#define SNC_UUID_WRITE "21CE62D2-58E5-48BB-BC4D-B18A40BC29AA"
-#define SNC_UUID_READ  "21CE62D2-58E5-48BB-BC4D-B18A40BC29AB"
 
 typedef int (*data_processing)(const char *data);
 

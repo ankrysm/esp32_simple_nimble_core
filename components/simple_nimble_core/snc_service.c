@@ -16,6 +16,8 @@ static const char *DEVICE_NAME = "BLE_monkey";
 /* Library function declarations */
 void ble_store_config_init(void);
 
+static TimerHandle_t snc_timer_handle = NULL;
+static uint16_t conn_handle=0;
 
 
 // ***********************************************************
@@ -45,22 +47,23 @@ static void print_conn_desc(struct ble_gap_conn_desc *desc) {
     char addr_str[18] = {0};
 
     /* Connection handle */
-    ESP_LOGI(TAG, "connection handle: %d", desc->conn_handle);
+    ESP_LOGI(TAG, "%s: connection handle: %d", __func__, desc->conn_handle);
 
     /* Local ID address */
     format_addr(addr_str, desc->our_id_addr.val);
-    ESP_LOGI(TAG, "device id address: type=%d, value=%s",
-             desc->our_id_addr.type, addr_str);
+    ESP_LOGI(TAG, "%s: device id address: type=%d, value=%s",
+             __func__, desc->our_id_addr.type, addr_str);
 
     /* Peer ID address */
     format_addr(addr_str, desc->peer_id_addr.val);
-    ESP_LOGI(TAG, "peer id address: type=%d, value=%s", desc->peer_id_addr.type,
+    ESP_LOGI(TAG, "%s: peer id address: type=%d, value=%s", __func__, desc->peer_id_addr.type,
              addr_str);
 
     /* Connection info */
     ESP_LOGI(TAG,
-             "conn_itvl=%d, conn_latency=%d, supervision_timeout=%d, "
+             "%s: conn_itvl=%d, conn_latency=%d, supervision_timeout=%d, "
              "encrypted=%d, authenticated=%d, bonded=%d",
+			 __func__,
              desc->conn_itvl, desc->conn_latency, desc->supervision_timeout,
              desc->sec_state.encrypted, desc->sec_state.authenticated,
              desc->sec_state.bonded);
@@ -174,7 +177,8 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
 
             /* Print connection descriptor */
             print_conn_desc(&desc);
-            //conn_handle = event->connect.conn_handle;
+
+            conn_handle = event->connect.conn_handle;
 
             /* Try to update connection parameters.
              * BT spec requires: supervision_timeout > (1+latency)*itvl/4
@@ -193,6 +197,10 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
                     "failed to update connection parameters, error code: %d",
                     rc);
             }
+
+            // start watchdog timer
+            xTimerStart(snc_timer_handle, 0);
+
         }
         /* Connection failed, restart advertising */
         else {
@@ -206,7 +214,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
         ESP_LOGI(TAG, "disconnected from peer; reason=%d",
                  event->disconnect.reason);
 
-        //conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
         // Restart advertising
         start_advertising();
@@ -355,6 +363,9 @@ static int data_w_chr_access(
 
     // Write characteristic event
     case BLE_GATT_ACCESS_OP_WRITE_CHR:
+    	// reset watchdog timer
+        xTimerStart(snc_timer_handle, 0);
+
         // Verify connection handle
         if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
             ESP_LOGI(TAG, "characteristic write; conn_handle=%d attr_handle=%d",
@@ -381,6 +392,7 @@ static int data_w_chr_access(
     	if ( data_processing_cb) {
     		return data_processing_cb(gatt_data_w_buffer);
     	}
+
     	return 0;
 
     // Unknown event
@@ -407,6 +419,9 @@ static int data_r_chr_access(
 
 	// Read characteristic event
 	case BLE_GATT_ACCESS_OP_READ_CHR:
+		// reset watchdog timer
+        xTimerStart(snc_timer_handle, 0);
+
 		ESP_LOGI(TAG, "%s: read message '%s'", __func__, gatt_data_r_buffer);
 
 		// Write the current string to the response buffer
@@ -507,8 +522,25 @@ void adv_init(void) {
     start_advertising();
 }
 
+static void snc_timer_cb( TimerHandle_t xTimer ){
+
+	int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM); // BLE_ERR_CONN_TERM_LOCAL);
+	ESP_LOGI(TAG, "%s: ble_gap_terminate rc:%d", __func__, rc);
+}
+
 int gap_init(void) {
     int rc = 0;
+
+    const int snc_timer_millies=30000; // TODO make it configurable
+
+	snc_timer_handle = xTimerCreate(
+			NULL,
+			pdMS_TO_TICKS(snc_timer_millies),
+			pdFALSE,
+			( void * ) 0,
+			snc_timer_cb
+	);
+
 
     // Call NimBLE GAP initialization API
     ble_svc_gap_init();
@@ -612,7 +644,6 @@ esp_err_t simple_ble_init(data_processing cb) {
         return ret;
     }
 
-#if CONFIG_BT_NIMBLE_GAP_SERVICE
     // GAP service initialization
     rc = gap_init();
     if (rc != 0) {
@@ -620,7 +651,6 @@ esp_err_t simple_ble_init(data_processing cb) {
         nimble_port_deinit();
         return ESP_FAIL;
     }
-#endif
 
     // GATT server initialization
     rc = gatt_svc_init();
