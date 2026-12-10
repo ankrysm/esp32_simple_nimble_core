@@ -25,7 +25,10 @@ static TimerHandle_t snc_timer_handle_x = NULL;
 static SemaphoreHandle_t snc_timer_mutex = NULL;
 static int snc_timeout_millies=120000;
 
+// some protos
 static void snc_timer_cb( TimerHandle_t xTimer );
+void gatt_svr_subscribe_cb(struct ble_gap_event *event);
+void gatt_svr_reset_heart_rate_subscription(void);
 
 static void snc_handle_timer(int timer_todo) {
 	if ( !snc_timer_mutex) {
@@ -96,23 +99,22 @@ inline static void format_addr(char *addr_str, uint8_t addr[]) {
 }
 
 static void print_conn_desc(struct ble_gap_conn_desc *desc) {
-    /* Local variables */
     char addr_str[18] = {0};
 
-    /* Connection handle */
+    // Connection handle
     ESP_LOGI(TAG, "%s: connection handle: %d", __func__, desc->conn_handle);
 
-    /* Local ID address */
+    // Local ID address
     format_addr(addr_str, desc->our_id_addr.val);
     ESP_LOGI(TAG, "%s: device id address: type=%d, value=%s",
              __func__, desc->our_id_addr.type, addr_str);
 
-    /* Peer ID address */
+    // Peer ID address
     format_addr(addr_str, desc->peer_id_addr.val);
     ESP_LOGI(TAG, "%s: peer id address: type=%d, value=%s", __func__, desc->peer_id_addr.type,
              addr_str);
 
-    /* Connection info */
+    // Connection info
     ESP_LOGI(TAG,
              "%s: conn_itvl=%d, conn_latency=%d, supervision_timeout=%d, "
              "encrypted=%d, authenticated=%d, bonded=%d",
@@ -198,6 +200,7 @@ static void start_advertising(void) {
     ESP_LOGI(TAG, "advertising started!");
 }
 
+
 /*
  * NimBLE applies an event-driven model to keep GAP service going
  * gap_event_handler is a callback function registered when calling
@@ -217,9 +220,9 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
                  event->connect.status == 0 ? "established" : "failed",
                  event->connect.status);
 
-        /* Connection succeeded */
+        // Connection succeeded
         if (event->connect.status == 0) {
-            /* Check connection handle */
+            // Check connection handle
             rc = ble_gap_conn_find(event->connect.conn_handle, &desc);
             if (rc != 0) {
                 ESP_LOGE(TAG,
@@ -228,14 +231,14 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
                 return rc;
             }
 
-            /* Print connection descriptor */
+            // Print connection descriptor
             print_conn_desc(&desc);
 
             conn_handle = event->connect.conn_handle;
 
-            /* Try to update connection parameters.
-             * BT spec requires: supervision_timeout > (1+latency)*itvl/4
-             * Ensure the timeout satisfies this constraint when latency=3. */
+            // Try to update connection parameters.
+            // BT spec requires: supervision_timeout > (1+latency)*itvl/4
+            // Ensure the timeout satisfies this constraint when latency=3.
             uint16_t min_timeout = (uint16_t)(((1 + 3) * (uint32_t)desc.conn_itvl) / 4 + 1);
             uint16_t supervision_timeout = (desc.supervision_timeout > min_timeout)
                                            ? desc.supervision_timeout : min_timeout;
@@ -252,7 +255,6 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
             }
 
             // start watchdog timer
-            //xTimerStart(snc_timer_handle, 0);
             snc_handle_timer(1);
 
         }
@@ -269,6 +271,9 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
                  event->disconnect.reason);
 
         conn_handle = BLE_HS_CONN_HANDLE_NONE;
+
+        /* Reset heart rate subscription state */
+        gatt_svr_reset_heart_rate_subscription();
 
         // Restart advertising
         start_advertising();
@@ -323,7 +328,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
                  event->subscribe.cur_indicate);
 
         // GATT subscribe event callback
-        //gatt_svr_subscribe_cb(event);
+        gatt_svr_subscribe_cb(event);
         return rc;
 
     // MTU update event
@@ -404,6 +409,43 @@ static const struct ble_gatt_svc_def snc_gatt_svr_svcs[] = {
 		},
 };
 
+static uint16_t heart_rate_chr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static bool heart_rate_chr_conn_handle_inited = false;
+static bool heart_rate_ind_status = false;
+
+/*
+ *  GATT server subscribe event callback
+ *      1. Update heart rate subscription status
+ */
+void gatt_svr_subscribe_cb(struct ble_gap_event *event) {
+    /* Check connection handle */
+    if (event->subscribe.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ESP_LOGI(TAG, "subscribe event; conn_handle=%d attr_handle=%d",
+                 event->subscribe.conn_handle, event->subscribe.attr_handle);
+    } else {
+        ESP_LOGI(TAG, "subscribe by nimble stack; attr_handle=%d",
+                 event->subscribe.attr_handle);
+    }
+
+    /* Check attribute handle */
+    if (event->subscribe.attr_handle == data_r_chr_val_handle) {
+        if (event->subscribe.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+            return;
+        }
+
+        /* Update heart rate subscription status */
+        heart_rate_chr_conn_handle = event->subscribe.conn_handle;
+        heart_rate_chr_conn_handle_inited = event->subscribe.cur_indicate;
+        heart_rate_ind_status = event->subscribe.cur_indicate;
+    }
+}
+
+void gatt_svr_reset_heart_rate_subscription(void) {
+    heart_rate_chr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    heart_rate_chr_conn_handle_inited = false;
+    heart_rate_ind_status = false;
+}
+
 // callback for write access by the client
 static int snc_data_w_chr_access(
 		uint16_t conn_handle,
@@ -417,7 +459,6 @@ static int snc_data_w_chr_access(
     // Write characteristic event
     case BLE_GATT_ACCESS_OP_WRITE_CHR:
     	// reset watchdog timer
-        //xTimerStart(snc_timer_handle, 0);
         snc_handle_timer(1);
 
         // Verify connection handle
@@ -474,7 +515,6 @@ static int snc_data_r_chr_access(
 	// Read characteristic event
 	case BLE_GATT_ACCESS_OP_READ_CHR:
 		// reset watchdog timer
-        //xTimerStart(snc_timer_handle, 0);
         snc_handle_timer(1);
 
 
@@ -688,18 +728,8 @@ esp_err_t snc_init(data_processing cb, int timeout_millies) {
     BaseType_t rc = 0;
     esp_err_t ret;
 
-//    const int snc_timer_millies=30000; // TODO make it configurable
-
     snc_timeout_millies = timeout_millies;
-
-//	snc_timer_handle = xTimerCreate(
-//			NULL,
-//			pdMS_TO_TICKS(timeout_millies),
-//			pdFALSE,
-//			( void * ) 0,
-//			snc_timer_cb
-//	);
-    snc_handle_timer(0); // init
+    snc_handle_timer(0); // init timer
 
     // NimBLE stack initialization
     ret = nimble_port_init();
@@ -741,8 +771,7 @@ void snc_cleanup() {
 	// destroy timer
 	ESP_LOGI(TAG, "%s: start", __func__);
 
-	//xTimerDelete(snc_timer_handle, pdMS_TO_TICKS(500));
-    snc_handle_timer(2); // delete
+    snc_handle_timer(2); // delete timer
 
 
 	// deinit nimble

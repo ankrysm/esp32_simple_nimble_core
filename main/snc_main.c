@@ -71,7 +71,7 @@ void app_main(void) {
 			, esp_get_minimum_free_heap_size()
 	);
 
-	int snc_timeout=15000;
+	int snc_timeout=60000;
 	ESP_LOGI(TAG, "%s: start MAIN LOOP", __func__);
 
 	enum {
@@ -84,6 +84,8 @@ void app_main(void) {
 
 	phase = ph_init;
 
+	snc_send_string_to_client("welcome");
+
 	int cntdown=0;
     int delay = 10000; // 10 sec
     while(1) {
@@ -93,7 +95,7 @@ void app_main(void) {
     		ESP_LOGI(TAG, "%s: init bluetooth stack", __func__);
     		ESP_ERROR_CHECK_WITHOUT_ABORT(snc_init(data_proc_cb, snc_timeout));
     		phase = ph_wait_for_stop_snc;
-    		cntdown = 12;
+    		cntdown = 120;
     		break;
     	case ph_wait_for_stop_snc:
     		cntdown--;
@@ -105,7 +107,7 @@ void app_main(void) {
 			ESP_LOGI(TAG, "%s: cleanup bluetooth stack", __func__);
 			snc_cleanup();
 			phase = ph_wait_for_start_snc;
-			cntdown=3;
+			cntdown=1;
 			break;
     	case ph_wait_for_start_snc:
     		cntdown--;
