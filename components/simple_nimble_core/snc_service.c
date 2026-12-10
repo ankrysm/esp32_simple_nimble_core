@@ -16,9 +16,62 @@ static const char *DEVICE_NAME = "BLE_monkey";
 /* Library function declarations */
 void ble_store_config_init(void);
 
-static TimerHandle_t snc_timer_handle = NULL;
+//static TimerHandle_t snc_timer_handle = NULL;
 static uint16_t conn_handle=0;
 
+// ************** Timer Util ***************************
+
+static TimerHandle_t snc_timer_handle_x = NULL;
+static SemaphoreHandle_t snc_timer_mutex = NULL;
+static int snc_timeout_millies=120000;
+
+static void snc_timer_cb( TimerHandle_t xTimer );
+
+static void snc_handle_timer(int timer_todo) {
+	if ( !snc_timer_mutex) {
+		snc_timer_mutex = xSemaphoreCreateMutex();
+	}
+	const int delayMillies=500;
+	if (xSemaphoreTake(snc_timer_mutex, pdMS_TO_TICKS(delayMillies)) == pdTRUE) {
+
+		switch (timer_todo) {
+		case 0: // Init
+			if ( snc_timer_handle_x) {
+				ESP_LOGE(TAG, "%s: timer handle is not null while init", __func__);
+			}
+			snc_timer_handle_x = xTimerCreate(
+					NULL,
+					pdMS_TO_TICKS(snc_timeout_millies),
+					pdFALSE,
+					( void * ) 0,
+					snc_timer_cb
+			);
+
+			break;
+		case 1: // start/restart timer
+			if ( snc_timer_handle_x) {
+				xTimerStart(snc_timer_handle_x, 0);
+			} else {
+				ESP_LOGE(TAG, "%s: start timer failed, timer not initialized", __func__);
+			}
+			break;
+		case 2: // delete timer
+			if ( snc_timer_handle_x) {
+				xTimerDelete(snc_timer_handle_x, pdMS_TO_TICKS(500));
+				snc_timer_handle_x = NULL;
+			} else {
+				ESP_LOGE(TAG, "%s: delete timer failed, timer already deleted", __func__);
+			}
+			break;
+		default:
+			ESP_LOGE(TAG, "%s: unexpected todo %s", __func__, timer_todo);
+		}
+		xSemaphoreGive(snc_timer_mutex);
+
+	} else {
+		ESP_LOGE(TAG, "%s: xSemaphoreTake failed", __func__);
+	}
+}
 
 // ***********************************************************
 // *************** GAP ***************************************
@@ -199,7 +252,8 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
             }
 
             // start watchdog timer
-            xTimerStart(snc_timer_handle, 0);
+            //xTimerStart(snc_timer_handle, 0);
+            snc_handle_timer(1);
 
         }
         /* Connection failed, restart advertising */
@@ -292,8 +346,8 @@ static char gatt_data_w_buffer[BLE_MESSAGE_LEN] = {0};
 static char gatt_data_r_buffer[BLE_MESSAGE_LEN] = {0};
 
 /* Private function declarations */
-static int data_w_chr_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg);
-static int data_r_chr_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg);
+static int snc_data_w_chr_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg);
+static int snc_data_r_chr_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg);
 
 /* Data service */
 static const ble_uuid16_t data_svc_uuid = BLE_UUID16_INIT(0x181C); // userdata
@@ -307,6 +361,7 @@ static const ble_uuid128_t data_w_chr_uuid =
 			0xe5, 0x58,
 			0xd2, 0x62, 0xce, 0x21);
 
+// "21 CE 62 D2 - 58 E5 - 48 BB - BC 4D - B1 8A 40 BC 29 AB"
 static const ble_uuid128_t data_r_chr_uuid =
     BLE_UUID128_INIT(
     		0xAB, 0x29, 0xbc, 0x40, 0x8a, 0xb1,
@@ -316,13 +371,11 @@ static const ble_uuid128_t data_r_chr_uuid =
 			0xd2, 0x62, 0xce, 0x21);
 
 
-//static const ble_uuid16_t data_w_chr_uuid = BLE_UUID16_INIT(0x2ACA); // unspecified
-//static const ble_uuid16_t data_r_chr_uuid = BLE_UUID16_INIT(0x2ACA); // unspecified //BLE_UUID16_INIT(0x2A4D); // Report
 static uint16_t data_w_chr_val_handle;
 static uint16_t data_r_chr_val_handle;
 
 /* GATT services table */
-static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
+static const struct ble_gatt_svc_def snc_gatt_svr_svcs[] = {
 		/* Data service  */
 		{
 				.type = BLE_GATT_SVC_TYPE_PRIMARY,
@@ -331,7 +384,7 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
 					// Data characteristic write
 					{
 						.uuid = &data_w_chr_uuid.u,
-						.access_cb = data_w_chr_access,
+						.access_cb = snc_data_w_chr_access,
 						.flags = BLE_GATT_CHR_F_WRITE ,
 						.val_handle = &data_w_chr_val_handle
 					},
@@ -339,7 +392,7 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
 					{
 						.uuid = &data_r_chr_uuid.u,
 						.flags = BLE_GATT_CHR_F_READ,
-						.access_cb = data_r_chr_access,
+						.access_cb = snc_data_r_chr_access,
 						.val_handle = &data_r_chr_val_handle
 					},
 					{0}
@@ -352,7 +405,7 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
 };
 
 // callback for write access by the client
-static int data_w_chr_access(
+static int snc_data_w_chr_access(
 		uint16_t conn_handle,
 		uint16_t attr_handle,
 		struct ble_gatt_access_ctxt *ctxt,
@@ -364,7 +417,8 @@ static int data_w_chr_access(
     // Write characteristic event
     case BLE_GATT_ACCESS_OP_WRITE_CHR:
     	// reset watchdog timer
-        xTimerStart(snc_timer_handle, 0);
+        //xTimerStart(snc_timer_handle, 0);
+        snc_handle_timer(1);
 
         // Verify connection handle
         if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
@@ -408,7 +462,7 @@ error:
 }
 
 // Callback for read access by the client
-static int data_r_chr_access(
+static int snc_data_r_chr_access(
 		uint16_t conn_handle,
 		uint16_t attr_handle,
 		struct ble_gatt_access_ctxt *ctxt,
@@ -420,7 +474,9 @@ static int data_r_chr_access(
 	// Read characteristic event
 	case BLE_GATT_ACCESS_OP_READ_CHR:
 		// reset watchdog timer
-        xTimerStart(snc_timer_handle, 0);
+        //xTimerStart(snc_timer_handle, 0);
+        snc_handle_timer(1);
+
 
 		ESP_LOGI(TAG, "%s: read message '%s'", __func__, gatt_data_r_buffer);
 
@@ -449,7 +505,7 @@ error:
  *      - Characteristic register event
  *      - Descriptor register event
  */
-void gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg) {
+void snc_gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg) {
 
 	char buf[BLE_UUID_STR_LEN];
 
@@ -486,12 +542,7 @@ void gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg) {
     }
 }
 
-// ***********************************************************
-// *************** PUBLIC ************************************
-// ***********************************************************
-
-
-void adv_init(void) {
+static void snc_adv_init(void) {
     int rc = 0;
     char addr_str[18] = {0};
 
@@ -522,24 +573,10 @@ void adv_init(void) {
     start_advertising();
 }
 
-static void snc_timer_cb( TimerHandle_t xTimer ){
 
-	int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM); // BLE_ERR_CONN_TERM_LOCAL);
-	ESP_LOGI(TAG, "%s: ble_gap_terminate rc:%d", __func__, rc);
-}
-
-int gap_init(void) {
+static int snc_gap_init(void) {
     int rc = 0;
 
-    const int snc_timer_millies=30000; // TODO make it configurable
-
-	snc_timer_handle = xTimerCreate(
-			NULL,
-			pdMS_TO_TICKS(snc_timer_millies),
-			pdFALSE,
-			( void * ) 0,
-			snc_timer_cb
-	);
 
 
     // Call NimBLE GAP initialization API
@@ -564,26 +601,27 @@ int gap_init(void) {
     return rc;
 }
 
+
 /*
  *  GATT server initialization
  *      1. Initialize GATT service
  *      2. Update NimBLE host GATT services counter
  *      3. Add GATT services to server
  */
-int gatt_svc_init(void) {
+int snc_gatt_svc_init(void) {
     int rc = 0;
 
     // 1. GATT service initialization
     ble_svc_gatt_init();
 
     // 2. Update GATT services counter
-    rc = ble_gatts_count_cfg(gatt_svr_svcs);
+    rc = ble_gatts_count_cfg(snc_gatt_svr_svcs);
     if (rc != 0) {
         return rc;
     }
 
     // 3. Add GATT services
-    rc = ble_gatts_add_svcs(gatt_svr_svcs);
+    rc = ble_gatts_add_svcs(snc_gatt_svr_svcs);
     if (rc != 0) {
         return rc;
     }
@@ -591,7 +629,6 @@ int gatt_svc_init(void) {
     return 0;
 }
 
-////////////////////////////////////////////////////////////////////////////////7
 
 /*
  *  Stack event callback functions
@@ -599,21 +636,21 @@ int gatt_svc_init(void) {
  *      - on_stack_sync is called when host has synced with controller
  */
 static void on_stack_reset(int reason) {
-    /* On reset, print reset reason to console */
+    // On reset, print reset reason to console
     ESP_LOGI(TAG, "nimble stack reset, reset reason: %d", reason);
 }
 
 static void on_stack_sync(void) {
-    /* On stack sync, do advertising initialization */
-    adv_init();
+    // On stack sync, do advertising initialization
+    snc_adv_init();
 }
 
 
-static void nimble_host_config_init(void) {
+static void snc_nimble_host_config_init(void) {
     // Set host callbacks
     ble_hs_cfg.reset_cb = on_stack_reset;
     ble_hs_cfg.sync_cb = on_stack_sync;
-    ble_hs_cfg.gatts_register_cb = gatt_svr_register_cb;
+    ble_hs_cfg.gatts_register_cb = snc_gatt_svr_register_cb;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
 
     // Store host configuration
@@ -621,7 +658,7 @@ static void nimble_host_config_init(void) {
 }
 
 
-static void nimble_host_task(void *param) {
+static void snc_nimble_host_task(void *param) {
     ESP_LOGI(TAG, "nimble host task has been started!");
 
     //This function won't return until nimble_port_stop() is executed
@@ -629,12 +666,40 @@ static void nimble_host_task(void *param) {
 
     // Clean up at exit
     nimble_port_freertos_deinit();
+
+
 }
 
+/**
+ * when timer runs out the connection will be closed
+ */
+static void snc_timer_cb( TimerHandle_t xTimer ){
 
-esp_err_t simple_ble_init(data_processing cb) {
+	int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM); // BLE_ERR_CONN_TERM_LOCAL);
+	ESP_LOGI(TAG, "%s: ble_gap_terminate rc:%d", __func__, rc);
+}
+
+// ***********************************************************
+// *************** PUBLIC ************************************
+// ***********************************************************
+
+
+esp_err_t snc_init(data_processing cb, int timeout_millies) {
     BaseType_t rc = 0;
     esp_err_t ret;
+
+//    const int snc_timer_millies=30000; // TODO make it configurable
+
+    snc_timeout_millies = timeout_millies;
+
+//	snc_timer_handle = xTimerCreate(
+//			NULL,
+//			pdMS_TO_TICKS(timeout_millies),
+//			pdFALSE,
+//			( void * ) 0,
+//			snc_timer_cb
+//	);
+    snc_handle_timer(0); // init
 
     // NimBLE stack initialization
     ret = nimble_port_init();
@@ -645,7 +710,7 @@ esp_err_t simple_ble_init(data_processing cb) {
     }
 
     // GAP service initialization
-    rc = gap_init();
+    rc = snc_gap_init();
     if (rc != 0) {
         ESP_LOGE(TAG, "failed to initialize GAP service, error code: %d", rc);
         nimble_port_deinit();
@@ -653,7 +718,7 @@ esp_err_t simple_ble_init(data_processing cb) {
     }
 
     // GATT server initialization
-    rc = gatt_svc_init();
+    rc = snc_gatt_svc_init();
     if (rc != 0) {
         ESP_LOGE(TAG, "failed to initialize GATT server, error code: %d", rc);
         nimble_port_deinit();
@@ -661,10 +726,10 @@ esp_err_t simple_ble_init(data_processing cb) {
     }
 
     // NimBLE host configuration initialization
-    nimble_host_config_init();
+    snc_nimble_host_config_init();
 
     // Start NimBLE host task thread and return
-    nimble_port_freertos_init(nimble_host_task);
+    nimble_port_freertos_init(snc_nimble_host_task);
 
     data_processing_cb = cb;
 
@@ -672,11 +737,31 @@ esp_err_t simple_ble_init(data_processing cb) {
 
 }
 
+void snc_cleanup() {
+	// destroy timer
+	ESP_LOGI(TAG, "%s: start", __func__);
+
+	//xTimerDelete(snc_timer_handle, pdMS_TO_TICKS(500));
+    snc_handle_timer(2); // delete
+
+
+	// deinit nimble
+
+	int rc = nimble_port_stop();
+	if (rc != 0) {
+		ESP_LOGE(TAG, "%s: nimble_port_stop failed, rc=%d", __func__, rc);
+	}
+
+	ESP_ERROR_CHECK_WITHOUT_ABORT(nimble_port_deinit());
+
+	ESP_LOGI(TAG, "%s: finished", __func__);
+}
+
 /**
  * @brief Sendet eine Zeichenkette an die definierte Characteristic
  * @param str Die zu sendende Zeichenkette
  */
-void send_string_to_client(const char *str) {
+void snc_send_string_to_client(const char *str) {
 
 	strlcpy(gatt_data_r_buffer, str?str:"", sizeof(gatt_data_r_buffer));
 

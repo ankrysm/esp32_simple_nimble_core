@@ -19,6 +19,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+#include "nvs.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -38,7 +39,7 @@ int data_proc_cb(const char *data) {
 
 	ESP_LOGI(TAG, "%s: message sent '%s'", __func__, txt);
 
-	send_string_to_client(txt);
+	snc_send_string_to_client(txt);
 
 	return 0;
 }
@@ -46,6 +47,12 @@ int data_proc_cb(const char *data) {
 
 void app_main(void) {
 	esp_err_t ret; // To store the return code
+
+	ESP_LOGI(TAG, "%s: initial: free_heap_size=%u, minimum_free_heap_size=%u"
+			, __func__
+			, esp_get_free_heap_size()
+			, esp_get_minimum_free_heap_size()
+	);
 
 	ret = nvs_flash_init();
 	if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
@@ -58,13 +65,75 @@ void app_main(void) {
 		return;
 	}
 
-	ESP_ERROR_CHECK(simple_ble_init(data_proc_cb));
+	ESP_LOGI(TAG, "%s: after flash init: free_heap_size=%u, minimum_free_heap_size=%u"
+			, __func__
+			, esp_get_free_heap_size()
+			, esp_get_minimum_free_heap_size()
+	);
 
+	int snc_timeout=15000;
 	ESP_LOGI(TAG, "%s: start MAIN LOOP", __func__);
 
+	enum {
+		ph_init=0,
+		ph_start_snc,
+		ph_wait_for_stop_snc,
+		ph_stop_snc,
+		ph_wait_for_start_snc,
+	} phase;
+
+	phase = ph_init;
+
+	int cntdown=0;
     int delay = 10000; // 10 sec
     while(1) {
+    	switch(phase) {
+    	case ph_init:
+    	case ph_start_snc:
+    		ESP_LOGI(TAG, "%s: init bluetooth stack", __func__);
+    		ESP_ERROR_CHECK_WITHOUT_ABORT(snc_init(data_proc_cb, snc_timeout));
+    		phase = ph_wait_for_stop_snc;
+    		cntdown = 12;
+    		break;
+    	case ph_wait_for_stop_snc:
+    		cntdown--;
+    		if ( cntdown == 0) {
+    			phase = ph_stop_snc;
+    		}
+    		break;
+    	case ph_stop_snc:
+			ESP_LOGI(TAG, "%s: cleanup bluetooth stack", __func__);
+			snc_cleanup();
+			phase = ph_wait_for_start_snc;
+			cntdown=3;
+			break;
+    	case ph_wait_for_start_snc:
+    		cntdown--;
+    		if ( cntdown == 0) {
+    			phase = ph_start_snc;
+    		}
+    		break;
+
+    	default:
+    		ESP_LOGE(TAG, "%s: unexpected phase %d", __func__, phase);
+
+    	}
     	vTaskDelay( pdMS_TO_TICKS(delay) );
+    	ESP_LOGI(TAG, "%s: ph:%d, cdwn:%d, free_heap_size=%u, minimum_free_heap_size=%u"
+    			, __func__
+				, phase
+				, cntdown
+				, esp_get_free_heap_size()
+				, esp_get_minimum_free_heap_size()
+    	);
+//    	if ( cntdown > 0) {
+//    		cntdown--;
+//    		if ( cntdown==0) {
+//    			ESP_LOGI(TAG, "%s: start cleanup bluetooth stack", __func__);
+//    			snc_cleanup();
+//    		}
+//    	}
+
     }
 }
 

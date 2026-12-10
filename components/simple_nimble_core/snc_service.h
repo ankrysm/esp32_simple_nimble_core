@@ -51,9 +51,9 @@
 typedef int (*data_processing)(const char *data);
 
 /* Prototypes */
-esp_err_t simple_ble_init(data_processing cb);
-
-void send_string_to_client(const char *str);
+esp_err_t snc_init(data_processing cb, int timeout_millies);
+void snc_cleanup();
+void snc_send_string_to_client(const char *str);
 
 
 #endif /* COMPONENTS_SIMPLE_NIMBLE_CORE_SNC_SERVICE_H_ */
