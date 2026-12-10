@@ -28,7 +28,7 @@ static int snc_timeout_millies=120000;
 // some protos
 static void snc_timer_cb( TimerHandle_t xTimer );
 void gatt_svr_subscribe_cb(struct ble_gap_event *event);
-void gatt_svr_reset_heart_rate_subscription(void);
+void gatt_svr_reset_subscription(void);
 
 static void snc_handle_timer(int timer_todo) {
 	if ( !snc_timer_mutex) {
@@ -273,7 +273,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
         conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
         /* Reset heart rate subscription state */
-        gatt_svr_reset_heart_rate_subscription();
+        gatt_svr_reset_subscription();
 
         // Restart advertising
         start_advertising();
@@ -409,16 +409,17 @@ static const struct ble_gatt_svc_def snc_gatt_svr_svcs[] = {
 		},
 };
 
-static uint16_t heart_rate_chr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-static bool heart_rate_chr_conn_handle_inited = false;
-static bool heart_rate_ind_status = false;
+static uint16_t data_chr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static bool data_chr_conn_handle_inited = false;
+static bool data_ind_status = false;
 
-/*
+/**
  *  GATT server subscribe event callback
- *      1. Update heart rate subscription status
+ *      1. Update data subscription status
  */
 void gatt_svr_subscribe_cb(struct ble_gap_event *event) {
-    /* Check connection handle */
+
+	// Check connection handle
     if (event->subscribe.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         ESP_LOGI(TAG, "subscribe event; conn_handle=%d attr_handle=%d",
                  event->subscribe.conn_handle, event->subscribe.attr_handle);
@@ -427,23 +428,28 @@ void gatt_svr_subscribe_cb(struct ble_gap_event *event) {
                  event->subscribe.attr_handle);
     }
 
-    /* Check attribute handle */
+    // Check attribute handle
     if (event->subscribe.attr_handle == data_r_chr_val_handle) {
         if (event->subscribe.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
             return;
         }
 
-        /* Update heart rate subscription status */
-        heart_rate_chr_conn_handle = event->subscribe.conn_handle;
-        heart_rate_chr_conn_handle_inited = event->subscribe.cur_indicate;
-        heart_rate_ind_status = event->subscribe.cur_indicate;
+        // Update data subscription status
+        data_chr_conn_handle = event->subscribe.conn_handle;
+        data_chr_conn_handle_inited = event->subscribe.cur_indicate;
+        data_ind_status = event->subscribe.cur_indicate;
     }
 }
 
-void gatt_svr_reset_heart_rate_subscription(void) {
-    heart_rate_chr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-    heart_rate_chr_conn_handle_inited = false;
-    heart_rate_ind_status = false;
+/**
+ * on disconnect:
+ *
+ * reset subscriptions
+ */
+void gatt_svr_reset_subscription(void) {
+    data_chr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    data_chr_conn_handle_inited = false;
+    data_ind_status = false;
 }
 
 // callback for write access by the client
