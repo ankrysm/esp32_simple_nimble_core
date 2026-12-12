@@ -45,14 +45,23 @@
 #define BLE_GAP_APPEARANCE_GENERIC_TAG 0x0200
 #define BLE_GAP_LE_ROLE_PERIPHERAL 0x00
 
-#define BLE_MESSAGE_LEN 20 // max. payload in NimBLE is 27 bytes
+#define BLE_MESSAGE_LEN 50 // TODO max. payload in NimBLE is 27 bytes
 
 
 typedef int (*data_processing)(const char *data);
 
+typedef struct snc_config {
+	data_processing callback;
+	char *device_name;
+	int session_timeout_millies;
+	int server_timeout_millies;
+} snc_config_t;
+
+
 /* Prototypes */
-esp_err_t snc_init(data_processing cb, int timeout_millies);
+esp_err_t snc_init(snc_config_t *config);
 void snc_cleanup();
+bool is_snc_up();
 void snc_send_string_to_client(const char *str);
 
 

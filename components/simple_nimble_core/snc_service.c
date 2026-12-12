@@ -11,69 +11,124 @@
 #include "snc_service.h"
 
 static const char *TAG = "BLE_SRVC";
-static const char *DEVICE_NAME = "BLE_monkey";
 
-/* Library function declarations */
+// Library function declarations
 void ble_store_config_init(void);
 
-//static TimerHandle_t snc_timer_handle = NULL;
 static uint16_t conn_handle=0;
+static bool snc_is_up = false;
 
 // ************** Timer Util ***************************
 
-static TimerHandle_t snc_timer_handle_x = NULL;
+typedef enum {
+	timer4session,
+	timer4server,
+	timer_handle_max,
+} timer_handle_t;
+
+static TimerHandle_t snc_timer_handle[timer_handle_max] = {NULL};
 static SemaphoreHandle_t snc_timer_mutex = NULL;
-static int snc_timeout_millies=120000;
+static int snc_session_timeout_millies=0;
+static int snc_server_timeout_millies=0;
+static char *device_name = NULL;
 
 // some protos
-static void snc_timer_cb( TimerHandle_t xTimer );
-void gatt_svr_subscribe_cb(struct ble_gap_event *event);
-void gatt_svr_reset_subscription(void);
+static void snc_session_timer_cb( TimerHandle_t xTimer );
+static void snc_server_timer_cb( TimerHandle_t xTimer );
+static void gatt_svr_subscribe_cb(struct ble_gap_event *event);
+static void gatt_svr_reset_subscription(void);
 
-static void snc_handle_timer(int timer_todo) {
+static bool snc_mutex_lock() {
 	if ( !snc_timer_mutex) {
 		snc_timer_mutex = xSemaphoreCreateMutex();
 	}
 	const int delayMillies=500;
-	if (xSemaphoreTake(snc_timer_mutex, pdMS_TO_TICKS(delayMillies)) == pdTRUE) {
+	return xSemaphoreTake(snc_timer_mutex, pdMS_TO_TICKS(delayMillies)) == pdTRUE;
+}
 
-		switch (timer_todo) {
-		case 0: // Init
-			if ( snc_timer_handle_x) {
-				ESP_LOGE(TAG, "%s: timer handle is not null while init", __func__);
-			}
-			snc_timer_handle_x = xTimerCreate(
+static void snc_mutex_unlock() {
+	xSemaphoreGive(snc_timer_mutex);
+}
+
+/**
+ * handle the session timer
+ * timer_todo:
+ *  0 - Initialize the timer
+ *  1 - start/restart then timer
+ *  2 - stop timer
+ *  3 - delete the timer
+ */
+static void snc_handle_timer(timer_handle_t th_idx, int timer_todo) {
+	int timeout_millies = 0;
+	TimerCallbackFunction_t timer_cb = NULL;
+	switch(th_idx) {
+	case timer4session:
+		timeout_millies = snc_session_timeout_millies;
+		timer_cb = snc_session_timer_cb;
+		break;
+	case timer4server:
+		timeout_millies = snc_server_timeout_millies;
+		timer_cb = snc_server_timer_cb;
+		break;
+	default:
+		ESP_LOGE(TAG, "%s: unexpected th_idx:%d", __func__, th_idx);
+		return;
+	}
+
+	//if (snc_mutex_lock()) {
+
+	switch (timer_todo) {
+	case 0: // Init
+		if ( snc_timer_handle[th_idx]) {
+			ESP_LOGE(TAG, "%s: timer handle is not null while init, delete timer", __func__);
+			xTimerDelete(snc_timer_handle[th_idx], pdMS_TO_TICKS(500));
+			snc_timer_handle[th_idx] = NULL;
+		}
+		if ( timeout_millies > 0) {
+			snc_timer_handle[th_idx] = xTimerCreate(
 					NULL,
-					pdMS_TO_TICKS(snc_timeout_millies),
-					pdFALSE,
+					pdMS_TO_TICKS(timeout_millies),
+					pdFALSE, // one shot
 					( void * ) 0,
-					snc_timer_cb
+					timer_cb
 			);
-
-			break;
-		case 1: // start/restart timer
-			if ( snc_timer_handle_x) {
-				xTimerStart(snc_timer_handle_x, 0);
+			ESP_LOGI(TAG, "%s: session timer created, timeout:%d", __func__, timeout_millies);
+		} else {
+			ESP_LOGI(TAG, "%s: no session timer created, timeout:%d", __func__, timeout_millies);
+		}
+		break;
+	case 1: // start/restart timer
+		if ( timeout_millies > 0 ) {
+			if ( snc_timer_handle[th_idx]) {
+				xTimerStart(snc_timer_handle[th_idx], 0);
 			} else {
 				ESP_LOGE(TAG, "%s: start timer failed, timer not initialized", __func__);
 			}
-			break;
-		case 2: // delete timer
-			if ( snc_timer_handle_x) {
-				xTimerDelete(snc_timer_handle_x, pdMS_TO_TICKS(500));
-				snc_timer_handle_x = NULL;
-			} else {
+		}
+		break;
+	case 2: // stop timer
+		if ( xTimerIsTimerActive(snc_timer_handle[th_idx])) {
+			xTimerStop(snc_timer_handle[th_idx],  pdMS_TO_TICKS(500));
+		}
+		break;
+	case 3: // delete timer
+		if ( snc_timer_handle[th_idx]) {
+			xTimerDelete(snc_timer_handle[th_idx], pdMS_TO_TICKS(500));
+			snc_timer_handle[th_idx] = NULL;
+		} else {
+			if ( timeout_millies > 0) {
 				ESP_LOGE(TAG, "%s: delete timer failed, timer already deleted", __func__);
 			}
-			break;
-		default:
-			ESP_LOGE(TAG, "%s: unexpected todo %s", __func__, timer_todo);
 		}
-		xSemaphoreGive(snc_timer_mutex);
-
-	} else {
-		ESP_LOGE(TAG, "%s: xSemaphoreTake failed", __func__);
+		break;
+	default:
+		ESP_LOGE(TAG, "%s: unexpected todo %s", __func__, timer_todo);
 	}
+	//		snc_mutex_unlock();
+	//
+	//	} else {
+	//		ESP_LOGE(TAG, "%s: snc_mutex_lock failed", __func__);
+	//	}
 }
 
 // ***********************************************************
@@ -137,7 +192,7 @@ static void start_advertising(void) {
     // Set device name
     name = ble_svc_gap_device_name();
     if (name == NULL) {
-        name = DEVICE_NAME;
+        name = device_name ? device_name: strdup("BLE_monkey");
     }
     adv_fields.name = (uint8_t *)name;
     adv_fields.name_len = strlen(name);
@@ -254,8 +309,16 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
                     rc);
             }
 
-            // start watchdog timer
-            snc_handle_timer(1);
+    		if ( snc_mutex_lock()) {
+                // start/restart session timer
+                snc_handle_timer(timer4session, 1);
+                // stop server timer
+                snc_handle_timer(timer4server, 2);
+
+    			snc_mutex_unlock();
+    		} else {
+    			ESP_LOGE(TAG, "%s: snc_mutex_lock failed!", __func__);
+    		}
 
         }
         /* Connection failed, restart advertising */
@@ -277,6 +340,16 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
 
         // Restart advertising
         start_advertising();
+
+		if ( snc_mutex_lock()) {
+            // start server timer
+            snc_handle_timer(timer4server, 1);
+
+			snc_mutex_unlock();
+		} else {
+			ESP_LOGE(TAG, "%s: snc_mutex_lock failed!", __func__);
+		}
+
         return rc;
 
     // Connection parameters update event
@@ -417,7 +490,7 @@ static bool data_ind_status = false;
  *  GATT server subscribe event callback
  *      1. Update data subscription status
  */
-void gatt_svr_subscribe_cb(struct ble_gap_event *event) {
+static void gatt_svr_subscribe_cb(struct ble_gap_event *event) {
 
 	// Check connection handle
     if (event->subscribe.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
@@ -446,7 +519,7 @@ void gatt_svr_subscribe_cb(struct ble_gap_event *event) {
  *
  * reset subscriptions
  */
-void gatt_svr_reset_subscription(void) {
+static void gatt_svr_reset_subscription(void) {
     data_chr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     data_chr_conn_handle_inited = false;
     data_ind_status = false;
@@ -465,7 +538,14 @@ static int snc_data_w_chr_access(
     // Write characteristic event
     case BLE_GATT_ACCESS_OP_WRITE_CHR:
     	// reset watchdog timer
-        snc_handle_timer(1);
+		if ( snc_mutex_lock()) {
+			// reset session timer
+			snc_handle_timer(timer4session, 1);
+			snc_mutex_unlock();
+
+		} else {
+			ESP_LOGE(TAG, "%s: snc_mutex_lock failed!", __func__);
+		}
 
         // Verify connection handle
         if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
@@ -520,10 +600,15 @@ static int snc_data_r_chr_access(
 
 	// Read characteristic event
 	case BLE_GATT_ACCESS_OP_READ_CHR:
-		// reset watchdog timer
-        snc_handle_timer(1);
 
+		if ( snc_mutex_lock()) {
+			// reset session timer
+			snc_handle_timer(timer4session, 1);
+			snc_mutex_unlock();
 
+		} else {
+			ESP_LOGE(TAG, "%s: snc_mutex_lock failed!", __func__);
+		}
 		ESP_LOGI(TAG, "%s: read message '%s'", __func__, gatt_data_r_buffer);
 
 		// Write the current string to the response buffer
@@ -620,19 +705,17 @@ static void snc_adv_init(void) {
 }
 
 
-static int snc_gap_init(void) {
+static int snc_gap_init() {
     int rc = 0;
-
-
 
     // Call NimBLE GAP initialization API
     ble_svc_gap_init();
 
     // Set GAP device name
-    rc = ble_svc_gap_device_name_set(DEVICE_NAME);
+    rc = ble_svc_gap_device_name_set(device_name);
     if (rc != 0) {
         ESP_LOGE(TAG, "failed to set device name to %s, error code: %d",
-                 DEVICE_NAME, rc);
+                 device_name, rc);
         return rc;
     }
 
@@ -717,12 +800,17 @@ static void snc_nimble_host_task(void *param) {
 }
 
 /**
+ * timer for session inactivity
  * when timer runs out the connection will be closed
  */
-static void snc_timer_cb( TimerHandle_t xTimer ){
+static void snc_session_timer_cb( TimerHandle_t xTimer ){
 
-	int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM); // BLE_ERR_CONN_TERM_LOCAL);
+	int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
 	ESP_LOGI(TAG, "%s: ble_gap_terminate rc:%d", __func__, rc);
+}
+
+static void snc_server_timer_cb( TimerHandle_t xTimer ){
+	snc_cleanup();
 }
 
 // ***********************************************************
@@ -730,64 +818,106 @@ static void snc_timer_cb( TimerHandle_t xTimer ){
 // ***********************************************************
 
 
-esp_err_t snc_init(data_processing cb, int timeout_millies) {
+esp_err_t snc_init(snc_config_t *config) {
     BaseType_t rc = 0;
     esp_err_t ret;
+    esp_err_t fret = ESP_FAIL;
 
-    snc_timeout_millies = timeout_millies;
-    snc_handle_timer(0); // init timer
 
-    // NimBLE stack initialization
-    ret = nimble_port_init();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "failed to initialize nimble stack, error code: %d ",
-                 ret);
-        return ret;
+    if ( snc_mutex_lock()) {
+
+    	if ( snc_is_up) {
+    		ESP_LOGW(TAG, "%s: snc is already up", __func__);
+    	} else {
+    		do {
+    			// init timer
+    			snc_session_timeout_millies = config->session_timeout_millies;
+    			snc_server_timeout_millies = config->server_timeout_millies;
+    			snc_handle_timer(timer4session, 0);
+    			snc_handle_timer(timer4server, 0);
+    			snc_handle_timer(timer4server, 1); // start it
+
+    			device_name = strdup(config->device_name ? config->device_name : "BLE_monkey");
+
+    			// NimBLE stack initialization
+    			ret = nimble_port_init();
+    			if (ret != ESP_OK) {
+    				ESP_LOGE(TAG, "failed to initialize nimble stack, error code: %d ",	ret);
+    				break;
+    			}
+
+    			// GAP service initialization
+    			rc = snc_gap_init();
+    			if (rc != 0) {
+    				ESP_LOGE(TAG, "failed to initialize GAP service, error code: %d", rc);
+    				nimble_port_deinit();
+    				break;
+    			}
+
+    			// GATT server initialization
+    			rc = snc_gatt_svc_init();
+    			if (rc != 0) {
+    				ESP_LOGE(TAG, "failed to initialize GATT server, error code: %d", rc);
+    				nimble_port_deinit();
+    				break;
+    			}
+
+    			// NimBLE host configuration initialization
+    			snc_nimble_host_config_init();
+
+    			// Start NimBLE host task thread and return
+    			nimble_port_freertos_init(snc_nimble_host_task);
+
+    			data_processing_cb = config->callback;
+
+    			snc_is_up = true;
+    			fret = ESP_OK;
+    		} while(0);
+    	}
+		snc_mutex_unlock();
+
+    } else {
+		ESP_LOGE(TAG, "%s: snc_mutex_lock failed", __func__);
     }
-
-    // GAP service initialization
-    rc = snc_gap_init();
-    if (rc != 0) {
-        ESP_LOGE(TAG, "failed to initialize GAP service, error code: %d", rc);
-        nimble_port_deinit();
-        return ESP_FAIL;
-    }
-
-    // GATT server initialization
-    rc = snc_gatt_svc_init();
-    if (rc != 0) {
-        ESP_LOGE(TAG, "failed to initialize GATT server, error code: %d", rc);
-        nimble_port_deinit();
-        return ESP_FAIL;
-    }
-
-    // NimBLE host configuration initialization
-    snc_nimble_host_config_init();
-
-    // Start NimBLE host task thread and return
-    nimble_port_freertos_init(snc_nimble_host_task);
-
-    data_processing_cb = cb;
-
-    return ESP_OK;
-
+	return fret;
 }
 
+/**
+ * cleanup the nimble stack
+ */
 void snc_cleanup() {
-	// destroy timer
 	ESP_LOGI(TAG, "%s: start", __func__);
 
-    snc_handle_timer(2); // delete timer
+	if (snc_mutex_lock()) {
+
+		if ( snc_is_up) {
+			// delete timer
+			snc_handle_timer(timer4session, 3);
+			snc_handle_timer(timer4server, 3);
+
+			// deinit nimble
+			int rc = nimble_port_stop();
+			if (rc != 0) {
+				ESP_LOGE(TAG, "%s: nimble_port_stop failed, rc=%d", __func__, rc);
+			}
+
+			ESP_ERROR_CHECK_WITHOUT_ABORT(nimble_port_deinit());
 
 
-	// deinit nimble
+			if ( device_name) {
+				free(device_name);
+				device_name = NULL;
+			}
+			snc_is_up = false;
+		} else {
+    		ESP_LOGW(TAG, "%s: snc isn't up anymore", __func__);
+		}
+		snc_mutex_unlock();
+		// keep the semaphore after this, it's to dangerous to delete it because of race conditions
 
-	int rc = nimble_port_stop();
-	if (rc != 0) {
-		ESP_LOGE(TAG, "%s: nimble_port_stop failed, rc=%d", __func__, rc);
+	} else {
+		ESP_LOGE(TAG, "%s: snc_mutex_lock failed", __func__);
 	}
-
-	ESP_ERROR_CHECK_WITHOUT_ABORT(nimble_port_deinit());
 
 	ESP_LOGI(TAG, "%s: finished", __func__);
 }
@@ -799,5 +929,18 @@ void snc_cleanup() {
 void snc_send_string_to_client(const char *str) {
 
 	strlcpy(gatt_data_r_buffer, str?str:"", sizeof(gatt_data_r_buffer));
+
+}
+
+bool is_snc_up() {
+	bool rc=false;
+	if (snc_mutex_lock()) {
+		rc = snc_is_up;
+		snc_mutex_unlock();
+	} else {
+		ESP_LOGE(TAG, "%s: snc_mutex_lock failed", __func__);
+	}
+
+	return rc;
 
 }
