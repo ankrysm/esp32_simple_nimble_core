@@ -75,8 +75,6 @@ static void snc_handle_timer(timer_handle_t th_idx, int timer_todo) {
 		return;
 	}
 
-	//if (snc_mutex_lock()) {
-
 	switch (timer_todo) {
 	case 0: // Init
 		if ( snc_timer_handle[th_idx]) {
@@ -124,11 +122,6 @@ static void snc_handle_timer(timer_handle_t th_idx, int timer_todo) {
 	default:
 		ESP_LOGE(TAG, "%s: unexpected todo %s", __func__, timer_todo);
 	}
-	//		snc_mutex_unlock();
-	//
-	//	} else {
-	//		ESP_LOGE(TAG, "%s: snc_mutex_lock failed", __func__);
-	//	}
 }
 
 // ***********************************************************
@@ -795,8 +788,6 @@ static void snc_nimble_host_task(void *param) {
 
     // Clean up at exit
     nimble_port_freertos_deinit();
-
-
 }
 
 /**
@@ -804,12 +795,16 @@ static void snc_nimble_host_task(void *param) {
  * when timer runs out the connection will be closed
  */
 static void snc_session_timer_cb( TimerHandle_t xTimer ){
+	ESP_LOGI(TAG, "%s: SESSION timer expired", __func__);
 
 	int rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-	ESP_LOGI(TAG, "%s: ble_gap_terminate rc:%d", __func__, rc);
+	if ( rc) {
+		ESP_LOGI(TAG, "%s: ble_gap_terminate rc:%d", __func__, rc);
+	}
 }
 
 static void snc_server_timer_cb( TimerHandle_t xTimer ){
+	ESP_LOGI(TAG, "%s: SERVER timer expired", __func__);
 	snc_cleanup();
 }
 

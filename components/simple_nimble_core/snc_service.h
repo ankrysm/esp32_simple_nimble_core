@@ -53,8 +53,9 @@ typedef int (*data_processing)(const char *data);
 typedef struct snc_config {
 	data_processing callback;
 	char *device_name;
-	int session_timeout_millies;
-	int server_timeout_millies;
+
+	int session_timeout_millies;// if > 0 : disconnect session after inactivity
+	int server_timeout_millies;// if > 0 : shutdown server if a connection is not established within the timeout period
 } snc_config_t;
 
 
